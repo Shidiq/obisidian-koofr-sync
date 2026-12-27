@@ -72,6 +72,8 @@ export class KoofrSyncSettingTab extends PluginSettingTab {
             const client = new WebDavClient(s.webdavUrl, s.username, s.password, s.remoteBaseDir);
             const result = await client.check();
             new Notice(result.message, result.ok ? 5000 : 10000);
+          } catch (e) {
+            new Notice(`Check the WebDAV URL: ${e instanceof Error ? e.message : String(e)}`, 10000);
           } finally {
             b.setDisabled(false).setButtonText("Check");
           }

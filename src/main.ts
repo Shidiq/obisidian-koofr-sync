@@ -52,7 +52,11 @@ export default class KoofrSyncPlugin extends Plugin {
 
     if (this.settings.syncOnStartup) {
       this.app.workspace.onLayoutReady(() => {
-        window.setTimeout(() => void this.runSync(false, false), this.settings.startupDelaySeconds * 1000);
+        const timer = window.setTimeout(
+          () => void this.runSync(false, false),
+          this.settings.startupDelaySeconds * 1000
+        );
+        this.register(() => window.clearTimeout(timer));
       });
     }
   }
@@ -237,7 +241,13 @@ export default class KoofrSyncPlugin extends Plugin {
         return;
       }
 
-      if (plan.dropRecords.length > 0 || plan.items.some((i) => i.action !== "skip")) await baseCache.load();
+      if (
+        plan.dropRecords.length > 0 ||
+        plan.renamedRecords.length > 0 ||
+        plan.items.some((i) => i.action !== "skip")
+      ) {
+        await baseCache.load();
+      }
       await client.ensureBaseDir();
       const result = await engine.execute(plan);
 

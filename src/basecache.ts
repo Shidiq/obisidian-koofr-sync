@@ -11,6 +11,18 @@ export function isMergeableTextPath(path: string): boolean {
 }
 
 /**
+ * Null when the bytes are not UTF-8 text: decoding them anyway would replace characters for good.
+ * A byte order mark is kept, so it survives a merge.
+ */
+export function decodeText(data: ArrayBuffer): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Stores the last-synced content of small text files, keyed by vault path.
  * Lives in the plugin folder (config dir), which is always excluded from sync.
  * This is what upgrades Smart Conflict from "keep both" to a true 3-way merge.
@@ -52,14 +64,21 @@ export class BaseCache {
 
   /** Whether `content` is exactly the last-synced content. False when nothing is cached. */
   matches(path: string, content: ArrayBuffer): boolean {
-    return this.cache[path] !== undefined && this.cache[path] === new TextDecoder("utf-8").decode(content);
+    return this.cache[path] !== undefined && this.cache[path] === decodeText(content);
   }
 
-  /** Store base content for a path; ignores non-text or oversized content. */
+  /** Store base content for a path. Content that cannot be merged clears it: the old base no longer applies. */
   set(path: string, content: ArrayBuffer): void {
-    if (!isMergeableTextPath(path) || content.byteLength > MAX_MERGE_SIZE) return;
-    this.cache[path] = new TextDecoder("utf-8").decode(content);
+    const text = isMergeableTextPath(path) && content.byteLength <= MAX_MERGE_SIZE ? decodeText(content) : null;
+    if (text === null) return this.delete(path);
+    this.cache[path] = text;
     this.dirty = true;
+  }
+
+  rename(from: string, to: string): void {
+    if (this.cache[from] === undefined) return;
+    this.cache[to] = this.cache[from];
+    this.delete(from);
   }
 
   delete(path: string): void {

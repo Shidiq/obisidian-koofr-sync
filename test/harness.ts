@@ -26,8 +26,9 @@ g.DOMParser = class {
   }
 };
 
-const enc = (s: string) => new TextEncoder().encode(s).buffer as ArrayBuffer;
-const dec = (b: ArrayBuffer) => new TextDecoder().decode(b);
+// File contents are strings with one character per byte, so tests can hold bytes that are not UTF-8.
+const enc = (s: string) => Uint8Array.from(s, (c) => c.charCodeAt(0)).buffer as ArrayBuffer;
+const dec = (b: ArrayBuffer) => Buffer.from(b).toString("latin1");
 const parent = (p: string) => p.split("/").slice(0, -1).join("/");
 const parents = (p: string): string[] => (parent(p) ? [...parents(parent(p)), parent(p)] : []);
 
@@ -37,6 +38,8 @@ export class FakeServer {
   log: string[] = [];
   maxParallelPuts = 0;
   latency = 0;
+  /** Koofr finds "Note.md" when asked for "note.md", and keeps the name it already has. */
+  ignoreCase = false;
   /** Return a response to override the default behaviour for one request. */
   intercept: (method: string, path: string) => any = () => undefined;
   private etag = 0;
@@ -50,6 +53,12 @@ export class FakeServer {
   count(method: string) {
     return this.log.filter((l) => l.startsWith(method + " ")).length;
   }
+  private storedName(path: string): string {
+    if (!path || !this.ignoreCase) return path;
+    const dir = this.storedName(parent(path));
+    const full = (dir ? dir + "/" : "") + path.split("/").pop();
+    return [...this.files.keys(), ...this.dirs].find((p) => p.toLowerCase() === full.toLowerCase()) ?? full;
+  }
   private xml(path: string, isDir: boolean) {
     const f = this.files.get(path);
     const href = "/dav/Vault/" + path.split("/").map(encodeURIComponent).join("/");
@@ -58,7 +67,9 @@ export class FakeServer {
     }</D:response>`;
   }
   handle = async (req: any): Promise<any> => {
-    const path = decodeURIComponent(new URL(req.url).pathname).replace(/^\/dav\/Vault\/?/, "").replace(/\/$/, "");
+    const path = this.storedName(
+      decodeURIComponent(new URL(req.url).pathname).replace(/^\/dav\/Vault\/?/, "").replace(/\/$/, "")
+    );
     this.log.push(`${req.method} ${path}`);
     const write = ["PUT", "DELETE", "MKCOL"].includes(req.method);
     if (write && this.locked.has(parent(path))) return { status: 423, text: "" };

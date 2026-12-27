@@ -126,6 +126,8 @@ export class WebDavClient {
   private knownDirs = new Map<string, Promise<void>>();
   // One in-flight write per remote folder — Koofr locks the folder while writing.
   private dirLocks = new Map<string, Promise<unknown>>();
+  // Files the server knows under another spelling, see useRemoteName.
+  private remoteNames = new Map<string, string>();
   private putFailures = 0;
   private putSuccesses = 0;
 
@@ -137,6 +139,15 @@ export class WebDavClient {
     this.authHeader = "Basic " + btoa(unescape(encodeURIComponent(`${username}:${password}`)));
     const u = new URL(this.baseUrl);
     this.basePathPrefix = decodeURIComponent(u.pathname).replace(/\/+$/, "");
+  }
+
+  /** From now on, requests for the file `path` go to `remotePath`. */
+  useRemoteName(path: string, remotePath: string): void {
+    this.remoteNames.set(path, remotePath);
+  }
+
+  private remoteName(path: string): string {
+    return this.remoteNames.get(path) ?? path;
   }
 
   private urlFor(path: string, isDir = false): string {
@@ -303,7 +314,10 @@ export class WebDavClient {
     if (resp.status === 404) throw new WebDavError("Not found", 404, dirPath);
     if (resp.status !== 207) throw davError("PROPFIND", resp, dirPath);
     const self = dirPath.replace(/\/+$/, "");
-    return this.parseMultistatus(resp.text).filter((e) => e.path !== self);
+    const entries = this.parseMultistatus(resp.text);
+    // Even an empty folder lists itself. Taking this for an empty one would delete its files.
+    if (entries.length === 0) throw new Error(`The server sent an empty listing for ${dirPath || "/"}`);
+    return entries.filter((e) => e.path !== self);
   }
 
   /**
@@ -314,9 +328,11 @@ export class WebDavClient {
     const files: RemoteEntry[] = [];
     const limit = pLimit(LIST_CONCURRENCY);
     let listed = 0;
+    let failed = false;
 
     const visit = async (dir: string): Promise<void> => {
-      const children = await limit(() => this.listDir(dir));
+      const children = await limit(async () => (failed ? [] : this.listDir(dir)));
+      if (failed) return;
       onListed(++listed);
       // Known to exist, so uploads need no MKCOL for it.
       if (dir === "") this.baseExists = true;
@@ -332,6 +348,7 @@ export class WebDavClient {
     try {
       await visit("");
     } catch (e) {
+      failed = true; // the other visits are still running
       if (e instanceof WebDavError && e.status === 404 && (e.path === "" || e.path === undefined)) {
         return []; // base dir missing — empty remote
       }
@@ -341,17 +358,21 @@ export class WebDavClient {
   }
 
   async getFile(path: string, size: number): Promise<ArrayBuffer> {
-    const resp = await this.request("GET", this.urlFor(path), {}, undefined, size);
-    if (resp.status >= 200 && resp.status < 300) return resp.arrayBuffer;
-    throw davError("GET", resp, path);
+    const resp = await this.request("GET", this.urlFor(this.remoteName(path)), {}, undefined, size);
+    if (resp.status < 200 || resp.status >= 300) throw davError("GET", resp, path);
+    // Koofr empties a file before it stores a new version, so this can catch another device mid-upload.
+    const got = resp.arrayBuffer.byteLength;
+    if (got !== size) throw new Error(`Downloaded ${got} bytes but the server listed ${size}, left for the next sync`);
+    return resp.arrayBuffer;
   }
 
   async putFile(path: string, data: ArrayBuffer): Promise<void> {
     this.checkPutBreaker(path);
-    await this.mkcolForFile(path);
-    await this.withDirLock(parentDir(path), async () => {
+    const remotePath = this.remoteName(path);
+    await this.mkcolForFile(remotePath);
+    await this.withDirLock(parentDir(remotePath), async () => {
       this.checkPutBreaker(path);
-      const resp = await this.request("PUT", this.urlFor(path), {
+      const resp = await this.request("PUT", this.urlFor(remotePath), {
         "Content-Type": "application/octet-stream",
       }, data, data.byteLength);
       if (resp.status >= 200 && resp.status < 300) {
@@ -374,8 +395,9 @@ export class WebDavClient {
   }
 
   async deleteFile(path: string): Promise<void> {
-    await this.withDirLock(parentDir(path), async () => {
-      const resp = await this.request("DELETE", this.urlFor(path));
+    const remotePath = this.remoteName(path);
+    await this.withDirLock(parentDir(remotePath), async () => {
+      const resp = await this.request("DELETE", this.urlFor(remotePath));
       // 404 = already gone, which is what we wanted
       if (resp.status !== 404 && (resp.status < 200 || resp.status >= 300)) {
         throw davError("DELETE", resp, path);
@@ -385,7 +407,7 @@ export class WebDavClient {
 
   /** PROPFIND Depth 0 on a single file — used to confirm a PUT and capture its etag. */
   async statFile(path: string): Promise<RemoteEntry | null> {
-    const resp = await this.request("PROPFIND", this.urlFor(path), {
+    const resp = await this.request("PROPFIND", this.urlFor(this.remoteName(path)), {
       Depth: "0",
       "Content-Type": "application/xml; charset=utf-8",
     }, PROPFIND_BODY);

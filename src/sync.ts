@@ -1,4 +1,4 @@
-import { App, TFile } from "obsidian";
+import { App, TFile, normalizePath } from "obsidian";
 import {
   KoofrSyncSettings,
   LocalEntry,
@@ -10,7 +10,7 @@ import {
   SyncRecord,
 } from "./types";
 import { WebDavClient, parentDir } from "./webdav";
-import { BaseCache, MAX_MERGE_SIZE, isMergeableTextPath } from "./basecache";
+import { BaseCache, MAX_MERGE_SIZE, decodeText, isMergeableTextPath } from "./basecache";
 import { threeWayMerge, conflictCopyName, buffersEqual, emptySideWinner } from "./conflict";
 import { listLocal, readLocal, writeLocal, trashLocal } from "./localfs";
 import { isIgnored, isIgnoredDir } from "./ignore";
@@ -18,6 +18,8 @@ import { pLimit } from "./concurrency";
 
 export interface FullSyncPlan extends SyncPlan {
   dropRecords: string[];
+  /** Records to move to the name the file has in the vault now: [from, to]. */
+  renamedRecords: [string, string][];
   localFileCount: number;
   warnings: string[];
 }
@@ -72,32 +74,56 @@ export class SyncEngine {
     const { app, client, records, ignores, onProgress } = this.deps;
     onProgress({ phase: "listing", done: 0, total: 0, failures: [] });
 
-    const localAll = listLocal(app);
     const remoteAll = await client.walk(
       (dir) => isIgnoredDir(dir, ignores),
       (done) => onProgress({ phase: "listing", done, total: 0, failures: [] })
     );
 
     const warnings: string[] = [];
-    const local = localAll.filter((e) => !isIgnored(e.path, ignores));
+    // After the slow remote listing, so that edits made meanwhile are part of the plan.
+    const local = listLocal(app).filter((e) => !isIgnored(e.path, ignores));
     const remote = remoteAll.filter((e) => !e.isDir && !isIgnored(e.path, ignores));
 
     // Warn about vault paths differing only by case (trouble on Windows/Koofr).
-    const lowerSeen = new Map<string, string>();
+    const localByName = new Map<string, string>();
     for (const e of local) {
-      const lower = e.path.toLowerCase();
-      const prev = lowerSeen.get(lower);
+      const name = looseName(e.path);
+      const prev = localByName.get(name);
       if (prev) warnings.push(`Paths differ only by case: "${prev}" vs "${e.path}"`);
-      lowerSeen.set(lower, e.path);
+      localByName.set(name, e.path);
     }
 
     onProgress({ phase: "planning", done: 0, total: 0, failures: [] });
 
     const localMap = new Map(local.map((e) => [e.path, e]));
-    const remoteMap = new Map(remote.map((e) => [e.path, e]));
+    // Koofr, Windows and macOS ignore case in names. Renaming "note.md" to "Note.md" must not count as
+    // a new file plus a deleted one there, since deleting the old name deletes the file itself.
     const recordPaths = Object.keys(records).filter((p) => !isIgnored(p, ignores));
+    const recordByName = new Map(recordPaths.map((p) => [looseName(p), p]));
+    const vaultPath = (path: string, taken: (p: string) => boolean): string => {
+      if (localMap.has(path)) return path;
+      const name = looseName(path);
+      const found = localByName.get(name) ?? (records[path] ? path : recordByName.get(name));
+      return found !== undefined && !taken(found) ? found : path;
+    };
 
-    const allPaths = new Set<string>([...localMap.keys(), ...remoteMap.keys(), ...recordPaths]);
+    const remotePaths = new Set(remote.map((e) => e.path));
+    const remoteMap = new Map<string, RemoteEntry>();
+    for (const e of remote) {
+      const path = vaultPath(e.path, (p) => remotePaths.has(p) || remoteMap.has(p));
+      if (path !== e.path) client.useRemoteName(path, e.path);
+      remoteMap.set(path, e);
+    }
+
+    const recordMap = new Map<string, SyncRecord>();
+    const renamedRecords: [string, string][] = [];
+    for (const old of recordPaths) {
+      const path = vaultPath(old, (p) => records[p] !== undefined || recordMap.has(p));
+      if (path !== old) renamedRecords.push([old, path]);
+      recordMap.set(path, records[old]);
+    }
+
+    const allPaths = new Set<string>([...localMap.keys(), ...remoteMap.keys(), ...recordMap.keys()]);
 
     const items: PlanItem[] = [];
     const dropRecords: string[] = [];
@@ -105,7 +131,7 @@ export class SyncEngine {
     for (const path of allPaths) {
       const L = localMap.get(path);
       const R = remoteMap.get(path);
-      const B = records[path];
+      const B = recordMap.get(path);
       items.push(...this.classify(path, L, R, B, dropRecords));
     }
 
@@ -115,6 +141,7 @@ export class SyncEngine {
       totalConsidered: allPaths.size,
       destructiveCount,
       dropRecords,
+      renamedRecords,
       localFileCount: local.length,
       warnings,
     };
@@ -213,6 +240,12 @@ export class SyncEngine {
       failedActions.add(item.action);
     };
 
+    for (const [from, to] of plan.renamedRecords) {
+      records[to] = records[from];
+      delete records[from];
+      baseCache.rename(from, to);
+    }
+
     const uploads = plan.items.filter((i) => i.action === "upload");
     const transfers = plan.items.filter((i) => ["download", "conflict", "adopt_record"].includes(i.action));
     const deletes = plan.items.filter((i) => i.action === "delete_local" || i.action === "delete_remote");
@@ -253,9 +286,13 @@ export class SyncEngine {
                 counts.downloaded++;
                 break;
               case "adopt_record":
-                await this.doAdopt(item.path, item.local!, item.remote!);
-                counts.adopted++;
-                break;
+                // Ticking a checkbox keeps the size, so text is compared. Other files are taken on trust.
+                if (!isMergeableTextPath(item.path)) {
+                  this.doAdopt(item.path, item.local!, item.remote!);
+                  counts.adopted++;
+                  break;
+                }
+              // falls through
               case "conflict":
                 await this.resolveConflict(item, counts, claimedNames);
                 break;
@@ -303,8 +340,7 @@ export class SyncEngine {
 
     onProgress({ phase: "saving", done, total, failures: failures.map((f) => f.path) });
     baseCache.prune(new Set(Object.keys(records)));
-    await baseCache.save();
-    await persist();
+    await baseCache.save(); // the caller saves the records along with the sync time
 
     return { aborted: null, counts, failures, warnings: plan.warnings };
   }
@@ -372,7 +408,7 @@ export class SyncEngine {
     }
     records[path] = {
       localMtime: local.mtime,
-      localSize: local.size,
+      localSize: size, // what was read and sent, which can be newer than the listing
       remoteEtag: remote.etag,
       remoteSize: remote.size,
       syncedAt: Date.now(),
@@ -382,16 +418,21 @@ export class SyncEngine {
 
   /** A sync leaves time to type: never overwrite or delete a file edited since it was listed. */
   private assertLocalUnchanged(path: string, listed: LocalEntry | undefined): void {
-    const file = this.deps.app.vault.getAbstractFileByPath(path);
+    const file = this.deps.app.vault.getAbstractFileByPath(normalizePath(path));
     const now = file instanceof TFile ? file.stat : undefined;
     if (now?.mtime !== listed?.mtime || now?.size !== listed?.size) {
       throw new Error("Edited on this device during the sync, left as is until the next one");
     }
   }
 
-  private async doDownload(path: string, remote: RemoteEntry, local: LocalEntry | undefined): Promise<void> {
+  private async doDownload(
+    path: string,
+    remote: RemoteEntry,
+    local: LocalEntry | undefined,
+    downloaded?: ArrayBuffer
+  ): Promise<void> {
     const { app, client, records, baseCache } = this.deps;
-    const data = await client.getFile(path, remote.size);
+    const data = downloaded ?? (await client.getFile(path, remote.size));
     this.assertLocalUnchanged(path, local);
     const entry = await writeLocal(app, path, data, remote.mtime);
     records[path] = {
@@ -404,8 +445,8 @@ export class SyncEngine {
     baseCache.set(path, data);
   }
 
-  private async doAdopt(path: string, local: LocalEntry, remote: RemoteEntry): Promise<void> {
-    const { app, records, baseCache } = this.deps;
+  private doAdopt(path: string, local: LocalEntry, remote: RemoteEntry, data?: ArrayBuffer): void {
+    const { records, baseCache } = this.deps;
     records[path] = {
       localMtime: local.mtime,
       localSize: local.size,
@@ -413,7 +454,22 @@ export class SyncEngine {
       remoteSize: remote.size,
       syncedAt: Date.now(),
     };
-    baseCache.set(path, await readLocal(app, path));
+    if (data) baseCache.set(path, data);
+  }
+
+  /**
+   * The remote version is safe in the vault, but `path` still has to be uploaded. If that fails, the
+   * next run must see a plain local edit, not the same conflict to resolve again.
+   */
+  private recordRemoteSeen(path: string, remote: RemoteEntry, data: ArrayBuffer): void {
+    this.deps.records[path] = {
+      localMtime: 0,
+      localSize: data.byteLength,
+      remoteEtag: remote.etag,
+      remoteSize: remote.size,
+      syncedAt: Date.now(),
+    };
+    this.deps.baseCache.set(path, data);
   }
 
   private async resolveConflict(
@@ -421,7 +477,7 @@ export class SyncEngine {
     counts: SyncCounts,
     claimedNames: Set<string>
   ): Promise<void> {
-    const { app, client, settings, records, baseCache } = this.deps;
+    const { app, client, settings, baseCache } = this.deps;
     const path = item.path;
     const local = item.local!;
     const remote = item.remote!;
@@ -430,7 +486,7 @@ export class SyncEngine {
     const remoteData = await client.getFile(path, remote.size);
 
     if (buffersEqual(localData, remoteData)) {
-      await this.doAdopt(path, local, remote);
+      this.doAdopt(path, local, remote, localData);
       counts.adopted++;
       return;
     }
@@ -442,7 +498,7 @@ export class SyncEngine {
       return;
     }
     if (winner === "remote") {
-      await this.doDownload(path, remote, local);
+      await this.doDownload(path, remote, local, remoteData);
       counts.downloaded++;
       return;
     }
@@ -453,7 +509,7 @@ export class SyncEngine {
         counts.uploaded++;
         return;
       case "keep_remote":
-        await this.doDownload(path, remote, local);
+        await this.doDownload(path, remote, local, remoteData);
         counts.downloaded++;
         return;
       case "keep_newer": {
@@ -462,7 +518,7 @@ export class SyncEngine {
           await this.doUpload(path, local);
           counts.uploaded++;
         } else {
-          await this.doDownload(path, remote, local);
+          await this.doDownload(path, remote, local, remoteData);
           counts.downloaded++;
         }
         return;
@@ -478,24 +534,16 @@ export class SyncEngine {
       isMergeableTextPath(path) &&
       localData.byteLength <= MAX_MERGE_SIZE &&
       remoteData.byteLength <= MAX_MERGE_SIZE;
+    const localText = mergeable ? decodeText(localData) : null;
+    const remoteText = mergeable ? decodeText(remoteData) : null;
 
-    if (mergeable) {
-      const decoder = new TextDecoder("utf-8");
+    if (localText !== null && remoteText !== null) {
       const style = path.toLowerCase().endsWith(".md") ? "mdFence" : "markers";
-      const outcome = threeWayMerge(decoder.decode(localData), base, decoder.decode(remoteData), style);
+      const outcome = threeWayMerge(localText, base, remoteText, style);
       const mergedBuf = new TextEncoder().encode(outcome.text).buffer as ArrayBuffer;
       this.assertLocalUnchanged(path, local);
       const entry = await writeLocal(app, path, mergedBuf, null);
-      // The local file now contains this remote version. If the upload below fails, the next run
-      // must see a plain local edit, not the same conflict to merge again.
-      records[path] = {
-        localMtime: 0,
-        localSize: remoteData.byteLength,
-        remoteEtag: remote.etag,
-        remoteSize: remote.size,
-        syncedAt: Date.now(),
-      };
-      baseCache.set(path, remoteData);
+      this.recordRemoteSeen(path, remote, remoteData);
       await this.doUpload(path, entry);
       counts.merged++;
       if (!outcome.clean) counts.mergedWithMarkers.push(path);
@@ -511,10 +559,16 @@ export class SyncEngine {
     );
     claimedNames.add(copyName);
     const copyEntry = await writeLocal(app, copyName, remoteData, remote.mtime);
+    this.recordRemoteSeen(path, remote, remoteData);
     await this.doUpload(copyName, copyEntry);
     await this.doUpload(path, local);
     counts.keptBoth++;
   }
+}
+
+/** Equal for names that a server or file system may treat as one: other case, other Unicode form. */
+function looseName(path: string): string {
+  return normalizePath(path).toLowerCase();
 }
 
 /**

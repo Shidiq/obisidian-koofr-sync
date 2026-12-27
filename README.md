@@ -60,12 +60,15 @@ After each successful sync of a small text file (`.md .txt .json .csv .canvas`, 
 
 1. If both sides are byte-identical → nothing to do.
 2. Small text files → 3-way merge. Non-overlapping edits merge cleanly; overlapping edits produce a conflict block and a notification. In `.md` files your local text stays inline and the remote version follows in a fenced ` ```new ` code block, so the note stays readable — pick one and delete the other. Other text files get git-style `<<<<<<< local / ======= / >>>>>>> remote` markers. With no cached base (first sync, or a cache that was cleared) the merge runs against an empty base, so a side that is empty loses cleanly instead of overwriting the other.
-3. Binary or large files → both versions are kept, on both sides.
+3. Binary files, large files, and text that is not UTF-8 → both versions are kept, on both sides.
+
+On the first sync, a text file that exists on both sides is downloaded and compared even when the sizes match. Other files of equal size are assumed to be identical.
 
 ## Notes & limitations
 
 - The app password is stored **in plain text** in `.obsidian/plugins/koofr-webdav-sync/data.json`. Use a Koofr *app* password so it can be revoked independently.
 - Empty folders are not synced (files only).
+- Renaming a file or folder by case only (`note.md` → `Note.md`) stays on that device; the server keeps the old name, and edits keep syncing. Koofr ignores case, so two files whose names differ only by case cannot both be stored there.
 - Files and folders whose name starts with a dot (`.obsidian`, `.git`, `.trash`, …), `node_modules`, and OS junk files are always ignored.
 - A file you edit while a sync is running is not overwritten; it is reported and handled on the next sync.
 - If an upload or download fails, the matching deletions wait for the next sync, so a half-finished rename never removes the only copy.

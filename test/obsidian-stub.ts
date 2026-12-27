@@ -19,7 +19,7 @@ export class Notice {
   }
 }
 export const Platform = { isMobile: false };
-export const normalizePath = (p: string) => p;
+export const normalizePath = (p: string) => p.replace(/[\u00A0\u202F]/g, " ").normalize("NFC");
 export const http = { handler: async (_req: any): Promise<any> => ({ status: 500 }) };
 export const requestUrl = (req: any) => http.handler(req);
 export class Plugin {

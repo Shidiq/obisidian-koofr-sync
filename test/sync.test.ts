@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Platform } from "obsidian";
 import { setup, sleep } from "./harness";
 import { isIgnoredDir } from "../src/ignore";
+import { threeWayMerge } from "../src/conflict";
 
 console.error = console.warn = () => {};
 
@@ -227,4 +228,165 @@ test("sync refuses to run next to a plugin with the old ID", async () => {
   app.plugins.enabledPlugins.clear();
   await sync();
   assert.equal(server.files.get("a.md")!.data, "edited");
+});
+
+test("first sync notices different content of the same size", async () => {
+  const { server, vault, sync } = await setup();
+  vault.write("todo.md", "- [x] task");
+  server.put("todo.md", "- [ ] task");
+  vault.write("same.md", "same");
+  server.put("same.md", "same");
+  await sync();
+  assert.match(vault.files.get("todo.md")!.data, /\[x\][\s\S]*\[ \]/);
+  assert.equal(server.files.get("todo.md")!.data, vault.files.get("todo.md")!.data);
+  assert.equal(server.count("PUT"), 1);
+});
+
+test("first sync does not read or download binaries of equal size", async () => {
+  const { server, vault, plugin, sync } = await setup();
+  vault.write("a.png", "img");
+  server.put("a.png", "img");
+  vault.adapter.readBinary = async () => assert.fail("read");
+  await sync();
+  assert.equal(server.count("GET"), 0);
+  assert.ok(plugin.records["a.png"]);
+});
+
+for (const ignoreCase of [true, false]) {
+  test(`changing only the case of a name deletes nothing (server ignores case: ${ignoreCase})`, async () => {
+    const { server, vault, plugin, sync } = await setup({ "notes/a.md": "one\n\nx\n\ntwo", "b.md": "b" });
+    server.ignoreCase = ignoreCase;
+    const { data, mtime } = vault.files.get("notes/a.md")!;
+    vault.files.delete("notes/a.md");
+    vault.files.set("Notes/A.md", { data, mtime });
+    for (let i = 0; i < 3; i++) await sync();
+    assert.equal(vault.files.get("Notes/A.md")?.data, data);
+    assert.deepEqual([...server.files.keys()].sort(), ["b.md", "notes/a.md"]);
+    assert.ok(plugin.records["Notes/A.md"] && !plugin.records["notes/a.md"]);
+
+    // Edits still travel both ways, and the merge base moved along.
+    vault.write("Notes/A.md", "ONE\n\nx\n\ntwo");
+    server.put("notes/a.md", "one\n\nx\n\nTWO");
+    await sync();
+    assert.equal(server.files.get("notes/a.md")!.data, "ONE\n\nx\n\nTWO");
+    assert.equal(vault.files.get("Notes/A.md")!.data, "ONE\n\nx\n\nTWO");
+    assert.equal(server.count("MKCOL"), 0);
+    vault.files.delete("Notes/A.md");
+    await sync();
+    assert.ok(!server.files.has("notes/a.md"));
+  });
+}
+
+test("a remote name in another Unicode form does not overwrite the local file", async () => {
+  const { server, vault, sync } = await setup();
+  vault.write("caf\u00e9.md", "mine");
+  server.put("cafe\u0301.md", "theirs, longer");
+  await sync();
+  await sync();
+  assert.match(vault.files.get("caf\u00e9.md")!.data, /mine[\s\S]*theirs/);
+  assert.equal(server.files.size, 1);
+});
+
+test("text that is not UTF-8 is kept in two copies, not merged into garbage", async () => {
+  const { server, vault, sync } = await setup({ "a.csv": "caf\xe9" });
+  vault.write("a.csv", "caf\xe9 1");
+  server.put("a.csv", "caf\xe9 22");
+  await sync();
+  const contents = [...vault.files].filter(([p]) => p.endsWith(".csv")).map(([, f]) => f.data);
+  assert.deepEqual(contents.sort(), ["caf\xe9 1", "caf\xe9 22"]);
+});
+
+test("keeping both does not add another copy when the upload failed", async () => {
+  const { server, vault, sync } = await setup({ "a.png": "base" });
+  vault.write("a.png", "mine!");
+  server.put("a.png", "theirs");
+  server.intercept = (m) => (m === "PUT" ? { status: 507, text: "" } : undefined);
+  await sync();
+  await sync();
+  server.intercept = () => undefined;
+  await sync();
+  assert.equal([...vault.files.keys()].filter((p) => p.includes("conflict")).length, 1);
+  assert.equal(server.files.get("a.png")!.data, "mine!");
+  assert.equal(server.files.size, 2);
+});
+
+test("a download cut short does not replace the local file", async () => {
+  const { server, vault, sync } = await setup({ "a.md": "local text" });
+  server.put("a.md", "a longer remote text");
+  server.intercept = (m) => (m === "GET" ? { status: 200, arrayBuffer: new ArrayBuffer(0) } : undefined);
+  await sync();
+  assert.equal(vault.files.get("a.md")!.data, "local text");
+  server.intercept = () => undefined;
+  await sync();
+  assert.equal(vault.files.get("a.md")!.data, "a longer remote text");
+});
+
+test("a folder listing without any entry aborts instead of deleting its files", async () => {
+  const { server, vault, sync } = await setup({ "d/a.md": "a", "b.md": "b", "c.md": "c" });
+  server.intercept = (m, p) =>
+    m === "PROPFIND" && p === "d" ? { status: 207, text: "<D:multistatus></D:multistatus>" } : undefined;
+  await sync();
+  assert.ok(vault.files.has("d/a.md"));
+});
+
+test("a failed listing stops the other listings and leaves the error in the status bar", async () => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 15; i++) files[`d${i}/x/y/n.md`] = "n";
+  const { server, plugin, sync } = await setup(files);
+  let status = "";
+  plugin.statusBar = { setText: (t: string) => (status = t) };
+  server.latency = 3;
+  server.intercept = (m, p) => (p === "d0" ? { status: 403, text: "" } : undefined);
+  await sync();
+  const requests = server.log.length;
+  await sleep(40);
+  assert.equal(server.log.length, requests);
+  assert.equal(status, "Koofr: error");
+});
+
+test("keep remote downloads a conflicting file once", async () => {
+  const { server, vault, sync } = await setup({ "a.md": "a" }, { conflictAction: "keep_remote" });
+  vault.write("a.md", "mine");
+  server.put("a.md", "theirs");
+  await sync();
+  assert.equal(vault.files.get("a.md")!.data, "theirs");
+  assert.equal(server.count("GET"), 1);
+});
+
+test("a sync saves the plugin data once", async () => {
+  const { plugin, sync } = await setup({ "a.md": "a" });
+  let saves = 0;
+  const save = plugin.saveData.bind(plugin);
+  plugin.saveData = (d: any) => (saves++, save(d));
+  await sync();
+  assert.equal(saves, 1);
+});
+
+test("merging a long note does not freeze", () => {
+  const base = Array.from({ length: 3000 }, (_, i) => (i % 2 ? "" : `paragraph ${i}`));
+  const local = base.with(4, "LOCAL");
+  const remote = base.with(2990, "REMOTE");
+  const start = performance.now();
+  const { clean, text } = threeWayMerge(local.join("\n"), base.join("\n"), remote.join("\n"), "mdFence");
+  assert.ok(performance.now() - start < 500);
+  assert.ok(clean);
+  assert.equal(text, local.with(2990, "REMOTE").join("\n"));
+});
+
+test("merge keeps one-sided changes exactly, including moved and repeated lines", () => {
+  let seed = 1;
+  const rnd = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+  const lines = (n: number) => Array.from({ length: n }, () => ["", "}", `l${rnd(30)}`, `u${rnd(1000)}`][rnd(4)]);
+  for (let run = 0; run < 300; run++) {
+    const base = lines(40);
+    const edited = [...base];
+    for (let i = rnd(6); i >= 0; i--) edited.splice(rnd(40), rnd(4), ...lines(rnd(4)));
+    edited.splice(rnd(20), 0, ...edited.splice(rnd(30), 5)); // move a block
+    const [o, e] = [base.join("\n"), edited.join("\n")];
+    for (const style of ["markers", "mdFence"] as const) {
+      assert.deepEqual(threeWayMerge(e, o, o, style), { clean: true, text: e });
+      assert.deepEqual(threeWayMerge(o, o, e, style), { clean: true, text: e });
+      assert.deepEqual(threeWayMerge(e, o, e, style), { clean: true, text: e });
+    }
+  }
 });
