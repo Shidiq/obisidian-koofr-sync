@@ -187,3 +187,44 @@ test("a merge whose upload fails is not merged a second time", async () => {
   assert.equal(vault.files.get("a.md")!.data.split("```new").length - 1, 1);
   assert.equal(server.files.get("a.md")!.data, vault.files.get("a.md")!.data);
 });
+
+const OLD = ".obsidian/plugins/koofr-sync";
+
+test("settings, history and merge bases move over from the old plugin ID", async () => {
+  const { server, vault, plugin, sync } = await setup({ "a.md": "one\n\nx\n\ntwo", "gone.md": "g" });
+  vault.write(`${OLD}/data.json`, JSON.stringify(plugin.data));
+  vault.write(`${OLD}/basecache.json`, vault.files.get(".obsidian/plugins/koofr-webdav-sync/basecache.json")!.data);
+  vault.files.delete(".obsidian/plugins/koofr-webdav-sync/basecache.json");
+  plugin.data = null; // a fresh install under the new ID
+  plugin.settings = plugin.records = {};
+  await plugin.loadAll();
+  assert.equal(plugin.settings.username, "u");
+  assert.ok(plugin.data.records["a.md"]);
+
+  vault.files.delete("gone.md"); // only known as a deletion through the old history
+  vault.write("a.md", "ONE\n\nx\n\ntwo");
+  server.put("a.md", "one\n\nx\n\nTWO");
+  await sync();
+  assert.ok(!server.files.has("gone.md"));
+  assert.equal(vault.files.get("a.md")!.data, "ONE\n\nx\n\nTWO");
+});
+
+test("data written by the other plugin with the old ID is not imported", async () => {
+  const { vault, plugin } = await setup();
+  vault.write(`${OLD}/data.json`, JSON.stringify({ refreshToken: "t", settings: {} }));
+  await plugin.loadAll();
+  assert.deepEqual(plugin.records, {});
+  assert.equal(plugin.data, null);
+});
+
+test("sync refuses to run next to a plugin with the old ID", async () => {
+  const { server, vault, app, notices, sync } = await setup({ "a.md": "a" });
+  app.plugins.enabledPlugins.add("koofr-sync");
+  vault.write("a.md", "edited");
+  await sync();
+  assert.equal(server.log.length, 0);
+  assert.match(notices[0].messages[0], /disable/i);
+  app.plugins.enabledPlugins.clear();
+  await sync();
+  assert.equal(server.files.get("a.md")!.data, "edited");
+});

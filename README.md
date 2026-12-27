@@ -17,11 +17,21 @@ Not in the community plugin store. Install with [BRAT](https://github.com/TfTHac
 1. Install the **BRAT** plugin from the community store and enable it.
 2. Command palette → **BRAT: Add a beta plugin for testing**.
 3. Paste `Shidiq/obisidian-koofr-sync` (note the repo name spelling) and choose the latest version.
-4. Enable **Koofr Sync** in Settings → Community plugins.
+4. Enable **Koofr WebDAV Sync** in Settings → Community plugins.
+
+### Upgrading from 0.1.4 or earlier
+
+The plugin ID changed from `koofr-sync` to `koofr-webdav-sync`, because the community store has an unrelated plugin with the ID `koofr-sync` and Obsidian's update check replaced this one with it. The new version installs next to the old one:
+
+1. Update through BRAT. If BRAT reports an error, remove this repo from its list and add it again.
+2. Disable **Koofr Sync** (the old ID), then enable **Koofr WebDAV Sync**. Settings, sync history, and merge bases are copied over the first time it loads. It will not sync while the old ID is enabled.
+3. Run a sync, then uninstall the old **Koofr Sync**. Reassign any hotkeys you had set.
+
+Do this on every device.
 
 BRAT will pull new releases automatically. To update by hand: **BRAT: Check for updates to all beta plugins**.
 
-Manual install instead: download `main.js` and `manifest.json` from the [latest release](https://github.com/Shidiq/obisidian-koofr-sync/releases/latest) into `<vault>/.obsidian/plugins/koofr-sync/`, then reload Obsidian.
+Manual install instead: download `main.js` and `manifest.json` from the [latest release](https://github.com/Shidiq/obisidian-koofr-sync/releases/latest) into `<vault>/.obsidian/plugins/koofr-webdav-sync/`, then reload Obsidian.
 
 ## Setup
 
@@ -32,8 +42,8 @@ Manual install instead: download `main.js` and `manifest.json` from the [latest 
    - App password: the password generated in step 1
    - Remote base folder: e.g. `ObsidianVault` (created automatically on first sync)
 3. Click **Check connectivity**.
-4. Run **Koofr Sync: Dry run** from the command palette and review the plan in the developer console (`Ctrl+Shift+I`).
-5. Run **Koofr Sync: Sync now** (or click the ribbon icon).
+4. Run **Koofr WebDAV Sync: Dry run** from the command palette and review the plan in the developer console (`Ctrl+Shift+I`).
+5. Run **Koofr WebDAV Sync: Sync now** (or click the ribbon icon).
 
 ## How syncing works
 
@@ -54,7 +64,7 @@ After each successful sync of a small text file (`.md .txt .json .csv .canvas`, 
 
 ## Notes & limitations
 
-- The app password is stored **in plain text** in `.obsidian/plugins/koofr-sync/data.json`. Use a Koofr *app* password so it can be revoked independently.
+- The app password is stored **in plain text** in `.obsidian/plugins/koofr-webdav-sync/data.json`. Use a Koofr *app* password so it can be revoked independently.
 - Empty folders are not synced (files only).
 - Files and folders whose name starts with a dot (`.obsidian`, `.git`, `.trash`, …), `node_modules`, and OS junk files are always ignored.
 - A file you edit while a sync is running is not overwritten; it is reported and handled on the next sync.
@@ -74,7 +84,7 @@ npm test        # full syncs against a fake WebDAV server
 Then link the plugin folder into a vault:
 
 ```
-New-Item -ItemType Junction -Path "<vault>\.obsidian\plugins\koofr-sync" -Target "<this repo>"
+New-Item -ItemType Junction -Path "<vault>\.obsidian\plugins\koofr-webdav-sync" -Target "<this repo>"
 ```
 
 ### Cutting a release

@@ -124,6 +124,7 @@ export class FakeVault {
       const f = this.files.get(p);
       return f ? { size: f.data.length, mtime: f.mtime } : null;
     },
+    copy: async (from: string, to: string) => this.write(to, this.files.get(from)!.data),
     trashLocal: async (p: string) => void this.files.delete(p),
   };
 }
@@ -131,7 +132,7 @@ export class FakeVault {
 export async function setup(files: Record<string, string> = {}, settings: object = {}) {
   const server = new FakeServer();
   const vault = new FakeVault();
-  const app = { vault, workspace: { layoutReady: true, onLayoutReady: () => {} } };
+  const app = { vault, plugins: { enabledPlugins: new Set<string>() }, workspace: { layoutReady: true, onLayoutReady: () => {} } };
   const plugin: any = new (KoofrSyncPlugin as any)(app);
   plugin.settings = {
     ...plugin.settings,

@@ -1,10 +1,13 @@
-import { Notice, Platform, Plugin } from "obsidian";
-import { DEFAULT_SETTINGS, KoofrSyncSettings, SyncProgress, SyncRecord } from "./types";
+import { Notice, Platform, Plugin, normalizePath } from "obsidian";
+import { DEFAULT_SETTINGS, KoofrSyncSettings, PluginData, SyncProgress, SyncRecord } from "./types";
 import { KoofrSyncSettingTab } from "./settings";
 import { WebDavClient } from "./webdav";
 import { SyncEngine, FullSyncPlan } from "./sync";
 import { BaseCache } from "./basecache";
 import { compileIgnores, builtinIgnores } from "./ignore";
+
+/** Our ID up to 0.1.4. Another plugin in the community store owns it, so its updates overwrote ours. */
+const OLD_ID = "koofr-sync";
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -59,9 +62,38 @@ export default class KoofrSyncPlugin extends Plugin {
   }
 
   async loadAll(): Promise<void> {
-    const data = (await this.loadData()) as { settings?: Partial<KoofrSyncSettings>; records?: Record<string, SyncRecord> } | null;
+    let data = (await this.loadData()) as Partial<PluginData> | null;
+    if (!data && (data = await this.importOldData())) await this.saveData(data);
     this.settings = { ...DEFAULT_SETTINGS, ...(data?.settings ?? {}) };
     this.records = data?.records ?? {};
+  }
+
+  /** Without the old history, files deleted since the last sync would come back. */
+  private async importOldData(): Promise<PluginData | null> {
+    const { adapter, configDir } = this.app.vault;
+    const oldDir = normalizePath(`${configDir}/plugins/${OLD_ID}`);
+    let data: PluginData;
+    try {
+      if (!(await adapter.exists(`${oldDir}/data.json`))) return null;
+      data = JSON.parse(await adapter.read(`${oldDir}/data.json`));
+    } catch (e) {
+      console.warn("[koofr-sync] could not read the old plugin data", e);
+      return null;
+    }
+    // The other plugin saves to the same path; only take data that is ours.
+    if (typeof data?.settings?.webdavUrl !== "string" || !data.records) return null;
+    try {
+      if (await adapter.exists(`${oldDir}/basecache.json`)) {
+        await adapter.copy(`${oldDir}/basecache.json`, `${this.pluginDir()}/basecache.json`);
+      }
+    } catch (e) {
+      console.warn("[koofr-sync] could not copy the old merge bases", e);
+    }
+    return data;
+  }
+
+  private pluginDir(): string {
+    return this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
   }
 
   async saveAll(): Promise<void> {
@@ -143,6 +175,14 @@ export default class KoofrSyncPlugin extends Plugin {
       }
       return;
     }
+    // `plugins` is not in the public typings.
+    const { plugins } = this.app as unknown as { plugins?: { enabledPlugins?: Set<string> } };
+    if (plugins?.enabledPlugins?.has(OLD_ID)) {
+      this.showError(
+        `Koofr WebDAV Sync is paused: disable the plugin "Koofr Sync" (${OLD_ID}) in Community plugins first. Two plugins syncing one vault can overwrite each other.`
+      );
+      return;
+    }
     // Until then the file list is incomplete, and missing files would be deleted from the server.
     if (!this.app.workspace.layoutReady) {
       if (interactive) new Notice("Koofr Sync: Obsidian is still loading this vault. Try again in a moment.");
@@ -160,7 +200,7 @@ export default class KoofrSyncPlugin extends Plugin {
       const ignores = [...builtinIgnores(this.app.vault.configDir), ...regexes];
 
       const client = new WebDavClient(s.webdavUrl, s.username, s.password, s.remoteBaseDir);
-      const baseCache = new BaseCache(this.app, this.manifest.dir ?? `${this.app.vault.configDir}/plugins/koofr-sync`);
+      const baseCache = new BaseCache(this.app, this.pluginDir());
 
       const engine = new SyncEngine({
         app: this.app,

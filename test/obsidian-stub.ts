@@ -24,7 +24,7 @@ export const http = { handler: async (_req: any): Promise<any> => ({ status: 500
 export const requestUrl = (req: any) => http.handler(req);
 export class Plugin {
   data: any = null;
-  manifest = { dir: ".obsidian/plugins/koofr-sync" };
+  manifest = { id: "koofr-webdav-sync", dir: ".obsidian/plugins/koofr-webdav-sync" };
   constructor(public app: any) {}
   async loadData() {
     return this.data;

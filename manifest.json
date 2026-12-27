@@ -1,6 +1,6 @@
 {
-  "id": "koofr-sync",
-  "name": "Koofr Sync",
+  "id": "koofr-webdav-sync",
+  "name": "Koofr WebDAV Sync",
   "version": "0.1.4",
   "minAppVersion": "1.4.0",
   "description": "Sync your vault to Koofr (or any WebDAV server) with smart conflict handling, regex ignore paths, and safety guards.",
