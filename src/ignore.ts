@@ -28,16 +28,28 @@ export function builtinIgnores(configDir: string): RegExp[] {
   const esc = configDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return [
     new RegExp(`^${esc}(/|$)`),
-    /(^|\/)\.git(\/|$)/,
-    /(^|\/)\.trash(\/|$)/,
+    // Obsidian never lists dotfiles, so a synced one would look deleted on the next run.
+    /(^|\/)\./,
     /(^|\/)node_modules(\/|$)/,
     /(^|\/)desktop\.ini$/,
     /(^|\/)Thumbs\.db$/,
-    /(^|\/)\.DS_Store$/,
   ];
 }
 
 /** `path` must be vault-relative with forward slashes. */
 export function isIgnored(path: string, regexes: RegExp[]): boolean {
   return regexes.some((r) => r.test(path));
+}
+
+/**
+ * True only when every path below `dir` is certain to be ignored, so listing it can be skipped.
+ * A wrong "yes" would make remote files look deleted, so a regex that constrains what follows
+ * the folder name (`$`, lookaround, word boundary) never qualifies, apart from the two common
+ * "folder and everything in it" endings: `(/|$)` and `(/.*)?$`.
+ */
+export function isIgnoredDir(dir: string, regexes: RegExp[]): boolean {
+  return regexes.some((r) => {
+    const src = r.source.replace(/\(\\?\/\|\$\)$|\(\\?\/\.\*\)\?\$$/, "\\/");
+    return !/\$|\(\?|\\b/i.test(src) && new RegExp(src).test(`${dir}/`);
+  });
 }

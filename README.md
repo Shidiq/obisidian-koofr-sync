@@ -8,7 +8,7 @@ Sync your Obsidian vault to [Koofr](https://koofr.eu) (or any WebDAV server). A 
 - **Abort sync if modification above percentage** — if more than N% of your files would be deleted or overwritten, the sync aborts before touching anything. A sync that would delete *every* local file always aborts.
 - Manual sync (ribbon icon / command), optional auto-sync every N minutes, optional sync on startup.
 - **Dry run** command that prints the full sync plan to the developer console without changing anything.
-- Works on mobile too (all HTTP goes through Obsidian's `requestUrl`, which bypasses CORS).
+- Works on mobile too (all HTTP goes through Obsidian's `requestUrl`, which bypasses CORS). Phones and tablets have no status bar, so progress shows in a notice there.
 
 ## Install
 
@@ -56,7 +56,9 @@ After each successful sync of a small text file (`.md .txt .json .csv .canvas`, 
 
 - The app password is stored **in plain text** in `.obsidian/plugins/koofr-sync/data.json`. Use a Koofr *app* password so it can be revoked independently.
 - Empty folders are not synced (files only).
-- The `.obsidian` config folder, `.git`, `.trash`, and OS junk files are always ignored.
+- Files and folders whose name starts with a dot (`.obsidian`, `.git`, `.trash`, …), `node_modules`, and OS junk files are always ignored.
+- A file you edit while a sync is running is not overwritten; it is reported and handled on the next sync.
+- If an upload or download fails, the matching deletions wait for the next sync, so a half-finished rename never removes the only copy.
 - Whole files are transferred in memory — very large files (hundreds of MB) are not a good fit.
 - "Keep newer" conflict mode compares server timestamps, which WebDAV servers don't always preserve; Smart Conflict (the default) never relies on them.
 
@@ -66,6 +68,7 @@ After each successful sync of a small text file (`.md .txt .json .csv .canvas`, 
 npm install
 npm run dev     # watch build
 npm run build   # type-check + production build
+npm test        # full syncs against a fake WebDAV server
 ```
 
 Then link the plugin folder into a vault:

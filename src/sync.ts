@@ -1,18 +1,19 @@
-import { App } from "obsidian";
+import { App, TFile } from "obsidian";
 import {
   KoofrSyncSettings,
   LocalEntry,
+  PlanAction,
   PlanItem,
   RemoteEntry,
   SyncPlan,
   SyncProgress,
   SyncRecord,
 } from "./types";
-import { WebDavClient } from "./webdav";
+import { WebDavClient, parentDir } from "./webdav";
 import { BaseCache, MAX_MERGE_SIZE, isMergeableTextPath } from "./basecache";
 import { threeWayMerge, conflictCopyName, buffersEqual, emptySideWinner } from "./conflict";
 import { listLocal, readLocal, writeLocal, trashLocal } from "./localfs";
-import { isIgnored } from "./ignore";
+import { isIgnored, isIgnoredDir } from "./ignore";
 import { pLimit } from "./concurrency";
 
 export interface FullSyncPlan extends SyncPlan {
@@ -29,6 +30,7 @@ export interface SyncCounts {
   merged: number;
   mergedWithMarkers: string[];
   keptBoth: number;
+  postponedDeletes: number;
   adopted: number;
   skipped: number;
 }
@@ -51,19 +53,30 @@ export interface EngineDeps {
   onProgress: (p: SyncProgress) => void;
 }
 
-const SAVE_EVERY = 20;
+const SAVE_INTERVAL_MS = 10_000;
+/** Uploads to one folder that share a single confirmation listing. */
+const UPLOAD_BATCH = 20;
+
+/** A PUT the server accepted but that has not been confirmed or recorded yet. */
+interface SentUpload {
+  path: string;
+  local: LocalEntry;
+  size: number;
+  text: ArrayBuffer | null; // kept only for the merge base, so a batch of images is not held in memory
+}
 
 export class SyncEngine {
   constructor(private deps: EngineDeps) {}
 
   async buildPlan(): Promise<FullSyncPlan> {
-    const { app, client, records, ignores, settings, onProgress } = this.deps;
+    const { app, client, records, ignores, onProgress } = this.deps;
     onProgress({ phase: "listing", done: 0, total: 0, failures: [] });
 
-    const [localAll, remoteAll] = await Promise.all([
-      Promise.resolve(listLocal(app)),
-      client.walk(settings.concurrency),
-    ]);
+    const localAll = listLocal(app);
+    const remoteAll = await client.walk(
+      (dir) => isIgnoredDir(dir, ignores),
+      (done) => onProgress({ phase: "listing", done, total: 0, failures: [] })
+    );
 
     const warnings: string[] = [];
     const local = localAll.filter((e) => !isIgnored(e.path, ignores));
@@ -180,7 +193,6 @@ export class SyncEngine {
 
   async execute(plan: FullSyncPlan): Promise<SyncResult> {
     const { client, records, baseCache, settings, persist, onProgress } = this.deps;
-    client.resetDirCache();
 
     const counts: SyncCounts = {
       uploaded: 0,
@@ -190,26 +202,32 @@ export class SyncEngine {
       merged: 0,
       mergedWithMarkers: [],
       keptBoth: 0,
+      postponedDeletes: 0,
       adopted: 0,
       skipped: plan.items.filter((i) => i.action === "skip").length,
     };
     const failures: { path: string; error: string }[] = [];
+    const failedActions = new Set<PlanAction>();
+    const fail = (item: PlanItem, e: unknown) => {
+      failures.push({ path: item.path, error: e instanceof Error ? e.message : String(e) });
+      failedActions.add(item.action);
+    };
 
-    const transfers = plan.items.filter((i) =>
-      ["upload", "download", "conflict", "adopt_record"].includes(i.action)
-    );
+    const uploads = plan.items.filter((i) => i.action === "upload");
+    const transfers = plan.items.filter((i) => ["download", "conflict", "adopt_record"].includes(i.action));
     const deletes = plan.items.filter((i) => i.action === "delete_local" || i.action === "delete_remote");
-    const total = transfers.length + deletes.length;
+    const total = uploads.length + transfers.length + deletes.length;
+    if (total > 0) onProgress({ phase: "applying", done: 0, total, failures: [] });
 
     let done = 0;
-    let sinceSave = 0;
+    let lastSave = Date.now();
     const tick = async () => {
       done++;
-      sinceSave++;
       onProgress({ phase: "applying", done, total, failures: failures.map((f) => f.path) });
-      if (sinceSave >= SAVE_EVERY) {
-        sinceSave = 0;
-        await persist();
+      if (Date.now() - lastSave >= SAVE_INTERVAL_MS) {
+        lastSave = Date.now();
+        // Together: a record newer than its cached base would merge against the wrong text.
+        await Promise.all([baseCache.save(), persist()]);
       }
     };
 
@@ -218,17 +236,20 @@ export class SyncEngine {
     const claimedNames = new Set<string>();
 
     // Transfers first: a failed transfer must never be followed by its counterpart's delete.
-    await Promise.all(
-      transfers.map((item) =>
+    await Promise.all([
+      ...byFolder(uploads).map((items) =>
+        limit(async () => {
+          for (let i = 0; i < items.length; i += UPLOAD_BATCH) {
+            await this.uploadBatch(items.slice(i, i + UPLOAD_BATCH), counts, fail, tick);
+          }
+        })
+      ),
+      ...transfers.map((item) =>
         limit(async () => {
           try {
             switch (item.action) {
-              case "upload":
-                await this.doUpload(item.path, item.local!);
-                counts.uploaded++;
-                break;
               case "download":
-                await this.doDownload(item.path, item.remote!);
+                await this.doDownload(item.path, item.remote!, item.local);
                 counts.downloaded++;
                 break;
               case "adopt_record":
@@ -240,30 +261,40 @@ export class SyncEngine {
                 break;
             }
           } catch (e) {
-            failures.push({ path: item.path, error: e instanceof Error ? e.message : String(e) });
+            fail(item, e);
           }
           await tick();
         })
-      )
+      ),
+    ]);
+
+    // A rename is an upload plus a delete. If the first half failed, the delete would remove
+    // the only copy on that side, so leave it for the next run.
+    const safeDeletes = deletes.filter(
+      (i) => !failedActions.has(i.action === "delete_remote" ? "upload" : "download")
     );
+    counts.postponedDeletes = deletes.length - safeDeletes.length;
 
     await Promise.all(
-      deletes.map((item) =>
+      byFolder(safeDeletes).map((items) =>
         limit(async () => {
-          try {
-            if (item.action === "delete_local") {
-              await trashLocal(this.deps.app, item.path);
-              counts.deletedLocal++;
-            } else {
-              await client.deleteFile(item.path);
-              counts.deletedRemote++;
+          for (const item of items) {
+            try {
+              if (item.action === "delete_local") {
+                this.assertLocalUnchanged(item.path, item.local);
+                await trashLocal(this.deps.app, item.path);
+                counts.deletedLocal++;
+              } else {
+                await client.deleteFile(item.path);
+                counts.deletedRemote++;
+              }
+              delete records[item.path];
+              baseCache.delete(item.path);
+            } catch (e) {
+              fail(item, e);
             }
-            delete records[item.path];
-            baseCache.delete(item.path);
-          } catch (e) {
-            failures.push({ path: item.path, error: e instanceof Error ? e.message : String(e) });
+            await tick();
           }
-          await tick();
         })
       )
     );
@@ -278,24 +309,90 @@ export class SyncEngine {
     return { aborted: null, counts, failures, warnings: plan.warnings };
   }
 
-  private async doUpload(path: string, local: LocalEntry): Promise<void> {
+  /** Upload files of one folder in turn, then confirm them with a single listing. */
+  private async uploadBatch(
+    items: PlanItem[],
+    counts: SyncCounts,
+    fail: (item: PlanItem, e: unknown) => void,
+    tick: () => Promise<void>
+  ): Promise<void> {
     const { app, client, records, baseCache } = this.deps;
-    const data = await readLocal(app, path);
-    await client.putFile(path, data);
-    const stat = await client.statFile(path);
+    const sent: { item: PlanItem; upload: SentUpload }[] = [];
+    for (const item of items) {
+      const { path } = item;
+      const local = item.local!;
+      try {
+        const data = await readLocal(app, path);
+        if (item.remote && item.record?.localSize === data.byteLength && baseCache.matches(path, data)) {
+          // Only the timestamp moved: the remote already has this content.
+          records[path] = { ...item.record, localMtime: local.mtime, localSize: local.size };
+          counts.adopted++;
+        } else {
+          sent.push({ item, upload: await this.send(path, local, data) });
+        }
+      } catch (e) {
+        fail(item, e);
+      }
+      await tick();
+    }
+
+    let listing = new Map<string, RemoteEntry>();
+    if (sent.length > 1) {
+      try {
+        listing = new Map((await client.listDir(parentDir(items[0].path))).map((e) => [e.path, e]));
+      } catch {
+        // each file is checked on its own below
+      }
+    }
+    for (const { item, upload } of sent) {
+      try {
+        await this.recordUpload(upload, listing.get(item.path));
+        counts.uploaded++;
+      } catch (e) {
+        fail(item, e);
+      }
+    }
+  }
+
+  private async doUpload(path: string, local: LocalEntry): Promise<void> {
+    await this.recordUpload(await this.send(path, local, await readLocal(this.deps.app, path)));
+  }
+
+  private async send(path: string, local: LocalEntry, data: ArrayBuffer): Promise<SentUpload> {
+    await this.deps.client.putFile(path, data);
+    return { path, local, size: data.byteLength, text: isMergeableTextPath(path) ? data : null };
+  }
+
+  /** Record an upload once the server is seen holding all of it; Koofr can accept a PUT and keep 0 bytes. */
+  private async recordUpload({ path, local, size, text }: SentUpload, listed?: RemoteEntry): Promise<void> {
+    const { client, records, baseCache } = this.deps;
+    const remote = listed ?? (await client.statFile(path));
+    if (!remote || remote.size !== size) {
+      throw new Error(`Uploaded ${size} bytes but the server has ${remote ? remote.size : "no file"}`);
+    }
     records[path] = {
       localMtime: local.mtime,
       localSize: local.size,
-      remoteEtag: stat?.etag ?? null,
-      remoteSize: stat?.size ?? data.byteLength,
+      remoteEtag: remote.etag,
+      remoteSize: remote.size,
       syncedAt: Date.now(),
     };
-    baseCache.set(path, data);
+    if (text) baseCache.set(path, text);
   }
 
-  private async doDownload(path: string, remote: RemoteEntry): Promise<void> {
+  /** A sync leaves time to type: never overwrite or delete a file edited since it was listed. */
+  private assertLocalUnchanged(path: string, listed: LocalEntry | undefined): void {
+    const file = this.deps.app.vault.getAbstractFileByPath(path);
+    const now = file instanceof TFile ? file.stat : undefined;
+    if (now?.mtime !== listed?.mtime || now?.size !== listed?.size) {
+      throw new Error("Edited on this device during the sync, left as is until the next one");
+    }
+  }
+
+  private async doDownload(path: string, remote: RemoteEntry, local: LocalEntry | undefined): Promise<void> {
     const { app, client, records, baseCache } = this.deps;
-    const data = await client.getFile(path);
+    const data = await client.getFile(path, remote.size);
+    this.assertLocalUnchanged(path, local);
     const entry = await writeLocal(app, path, data, remote.mtime);
     records[path] = {
       localMtime: entry.mtime,
@@ -324,13 +421,13 @@ export class SyncEngine {
     counts: SyncCounts,
     claimedNames: Set<string>
   ): Promise<void> {
-    const { app, client, settings } = this.deps;
+    const { app, client, settings, records, baseCache } = this.deps;
     const path = item.path;
     const local = item.local!;
     const remote = item.remote!;
 
     const localData = await readLocal(app, path);
-    const remoteData = await client.getFile(path);
+    const remoteData = await client.getFile(path, remote.size);
 
     if (buffersEqual(localData, remoteData)) {
       await this.doAdopt(path, local, remote);
@@ -345,7 +442,7 @@ export class SyncEngine {
       return;
     }
     if (winner === "remote") {
-      await this.doDownload(path, remote);
+      await this.doDownload(path, remote, local);
       counts.downloaded++;
       return;
     }
@@ -356,7 +453,7 @@ export class SyncEngine {
         counts.uploaded++;
         return;
       case "keep_remote":
-        await this.doDownload(path, remote);
+        await this.doDownload(path, remote, local);
         counts.downloaded++;
         return;
       case "keep_newer": {
@@ -365,7 +462,7 @@ export class SyncEngine {
           await this.doUpload(path, local);
           counts.uploaded++;
         } else {
-          await this.doDownload(path, remote);
+          await this.doDownload(path, remote, local);
           counts.downloaded++;
         }
         return;
@@ -376,7 +473,7 @@ export class SyncEngine {
 
     // No cached base (e.g. first sync) → merge against an empty base: whichever
     // side is empty loses cleanly, overlapping content gets conflict markers.
-    const base = this.deps.baseCache.get(path) ?? "";
+    const base = baseCache.get(path) ?? "";
     const mergeable =
       isMergeableTextPath(path) &&
       localData.byteLength <= MAX_MERGE_SIZE &&
@@ -387,7 +484,18 @@ export class SyncEngine {
       const style = path.toLowerCase().endsWith(".md") ? "mdFence" : "markers";
       const outcome = threeWayMerge(decoder.decode(localData), base, decoder.decode(remoteData), style);
       const mergedBuf = new TextEncoder().encode(outcome.text).buffer as ArrayBuffer;
+      this.assertLocalUnchanged(path, local);
       const entry = await writeLocal(app, path, mergedBuf, null);
+      // The local file now contains this remote version. If the upload below fails, the next run
+      // must see a plain local edit, not the same conflict to merge again.
+      records[path] = {
+        localMtime: 0,
+        localSize: remoteData.byteLength,
+        remoteEtag: remote.etag,
+        remoteSize: remote.size,
+        syncedAt: Date.now(),
+      };
+      baseCache.set(path, remoteData);
       await this.doUpload(path, entry);
       counts.merged++;
       if (!outcome.clean) counts.mergedWithMarkers.push(path);
@@ -407,4 +515,19 @@ export class SyncEngine {
     await this.doUpload(path, local);
     counts.keptBoth++;
   }
+}
+
+/**
+ * Koofr accepts one write per folder at a time. Handing each folder's writes to one worker
+ * keeps the other workers busy elsewhere instead of queueing on the same folder.
+ */
+function byFolder(items: PlanItem[]): PlanItem[][] {
+  const folders = new Map<string, PlanItem[]>();
+  for (const item of items) {
+    const dir = parentDir(item.path);
+    const folder = folders.get(dir);
+    if (folder) folder.push(item);
+    else folders.set(dir, [item]);
+  }
+  return [...folders.values()];
 }

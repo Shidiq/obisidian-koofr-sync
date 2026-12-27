@@ -5,7 +5,8 @@
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "test": "esbuild test/sync.test.ts --bundle --platform=node --alias:obsidian=./test/obsidian-stub.ts --outfile=node_modules/.cache/sync.test.cjs --log-level=warning && node node_modules/.cache/sync.test.cjs"
   },
   "keywords": [
     "obsidian",

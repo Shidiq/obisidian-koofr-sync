@@ -22,8 +22,22 @@ const MAX_ATTEMPTS = 5;
  */
 const PUT_BREAKER_THRESHOLD = 3;
 const BASE_BACKOFF_MS = 400;
+/** requestUrl has no timeout of its own; iOS can leave a request pending forever after a suspend. */
+const TIMEOUT_MS = 60_000;
+/** Slowest transfer speed still treated as alive (20 KB/s). */
+const MIN_BYTES_PER_MS = 20;
+/** Listing is read-only and never hits Koofr's folder lock, so it can run wider than transfers. */
+const LIST_CONCURRENCY = 10;
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`No answer from the server after ${Math.round(ms / 1000)}s`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -36,7 +50,7 @@ const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?>
 </d:propfind>`;
 
 /** Parent folder of a vault-relative path; "" means the remote base dir itself. */
-function parentDir(path: string): string {
+export function parentDir(path: string): string {
   const i = path.lastIndexOf("/");
   return i === -1 ? "" : path.slice(0, i);
 }
@@ -102,8 +116,11 @@ export interface ConnectivityResult {
   message: string;
 }
 
+/** Create one per sync run: folder knowledge and the upload breaker must not outlive it. */
 export class WebDavClient {
+  private rootUrl: string; // WebDAV root as configured, no trailing slash
   private baseUrl: string; // full URL to the remote base dir, no trailing slash
+  private baseExists = false;
   private basePathPrefix: string; // decoded pathname of baseUrl, used to strip hrefs
   private authHeader: string;
   private knownDirs = new Map<string, Promise<void>>();
@@ -113,9 +130,9 @@ export class WebDavClient {
   private putSuccesses = 0;
 
   constructor(webdavUrl: string, username: string, password: string, remoteBaseDir: string) {
-    const root = webdavUrl.replace(/\/+$/, "");
+    this.rootUrl = webdavUrl.replace(/\/+$/, "");
     const baseDirPart = encodeSegments(remoteBaseDir);
-    this.baseUrl = baseDirPart ? `${root}/${baseDirPart}` : root;
+    this.baseUrl = baseDirPart ? `${this.rootUrl}/${baseDirPart}` : this.rootUrl;
     // btoa(unescape(encodeURIComponent(...))) handles non-ASCII credentials
     this.authHeader = "Basic " + btoa(unescape(encodeURIComponent(`${username}:${password}`)));
     const u = new URL(this.baseUrl);
@@ -131,32 +148,36 @@ export class WebDavClient {
   /**
    * One request, retried on transient failures (locked folder, throttling, 5xx,
    * network errors). All verbs used here are idempotent, so replaying is safe.
+   * `bytes` is the size of the file being transferred, to scale the timeout.
    */
   private async request(
     method: string,
     url: string,
     extraHeaders: Record<string, string> = {},
     body?: string | ArrayBuffer,
-    attempts = MAX_ATTEMPTS
+    bytes = 0
   ): Promise<RequestUrlResponse> {
     let lastError: unknown = null;
-    for (let attempt = 1; attempt <= attempts; attempt++) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       let resp: RequestUrlResponse;
       try {
-        resp = await requestUrl({
-          url,
-          method,
-          headers: { Authorization: this.authHeader, ...extraHeaders },
-          body,
-          throw: false,
-        });
+        resp = await withTimeout(
+          requestUrl({
+            url,
+            method,
+            headers: { Authorization: this.authHeader, ...extraHeaders },
+            body,
+            throw: false,
+          }),
+          TIMEOUT_MS + bytes / MIN_BYTES_PER_MS
+        );
       } catch (e) {
         lastError = e;
-        if (attempt === attempts) break;
+        if (attempt === MAX_ATTEMPTS) break;
         await sleep(this.backoff(attempt));
         continue;
       }
-      if (!RETRY_STATUSES.has(resp.status) || attempt === attempts) return resp;
+      if (!RETRY_STATUSES.has(resp.status) || attempt === MAX_ATTEMPTS) return resp;
       await sleep(this.backoff(attempt));
     }
     throw lastError instanceof Error
@@ -208,6 +229,10 @@ export class WebDavClient {
 
   private parseMultistatus(xml: string): RemoteEntry[] {
     const doc = new DOMParser().parseFromString(xml, "application/xml");
+    // Browsers keep whatever parsed before the error; a partial listing would read as deletions.
+    if (doc.getElementsByTagName("parsererror").length > 0) {
+      throw new Error("The server sent an incomplete or invalid folder listing");
+    }
     const responses = doc.getElementsByTagNameNS("DAV:", "response");
     const entries: RemoteEntry[] = [];
     for (let i = 0; i < responses.length; i++) {
@@ -282,19 +307,24 @@ export class WebDavClient {
   }
 
   /**
-   * Recursively list all files under the base dir (Depth-1 walks, bounded concurrency).
-   * A 404 on the base dir itself is treated as an empty remote.
+   * Recursively list all files under the base dir (Depth-1 walks, bounded concurrency),
+   * leaving out folders `skipDir` accepts. A 404 on the base dir itself is an empty remote.
    */
-  async walk(concurrency: number): Promise<RemoteEntry[]> {
+  async walk(skipDir: (dir: string) => boolean, onListed: (folders: number) => void): Promise<RemoteEntry[]> {
     const files: RemoteEntry[] = [];
-    const limit = pLimit(Math.max(1, concurrency));
+    const limit = pLimit(LIST_CONCURRENCY);
+    let listed = 0;
 
     const visit = async (dir: string): Promise<void> => {
       const children = await limit(() => this.listDir(dir));
+      onListed(++listed);
+      // Known to exist, so uploads need no MKCOL for it.
+      if (dir === "") this.baseExists = true;
+      else this.knownDirs.set(dir, Promise.resolve());
       const subdirs: string[] = [];
       for (const c of children) {
-        if (c.isDir) subdirs.push(c.path);
-        else files.push(c);
+        if (!c.isDir) files.push(c);
+        else if (!skipDir(c.path)) subdirs.push(c.path);
       }
       await Promise.all(subdirs.map((d) => visit(d)));
     };
@@ -310,8 +340,8 @@ export class WebDavClient {
     return files;
   }
 
-  async getFile(path: string): Promise<ArrayBuffer> {
-    const resp = await this.request("GET", this.urlFor(path));
+  async getFile(path: string, size: number): Promise<ArrayBuffer> {
+    const resp = await this.request("GET", this.urlFor(path), {}, undefined, size);
     if (resp.status >= 200 && resp.status < 300) return resp.arrayBuffer;
     throw davError("GET", resp, path);
   }
@@ -323,7 +353,7 @@ export class WebDavClient {
       this.checkPutBreaker(path);
       const resp = await this.request("PUT", this.urlFor(path), {
         "Content-Type": "application/octet-stream",
-      }, data);
+      }, data, data.byteLength);
       if (resp.status >= 200 && resp.status < 300) {
         this.putSuccesses++;
         return;
@@ -353,7 +383,7 @@ export class WebDavClient {
     });
   }
 
-  /** PROPFIND Depth 0 on a single file — used to capture the fresh etag after PUT. */
+  /** PROPFIND Depth 0 on a single file — used to confirm a PUT and capture its etag. */
   async statFile(path: string): Promise<RemoteEntry | null> {
     const resp = await this.request("PROPFIND", this.urlFor(path), {
       Depth: "0",
@@ -391,21 +421,18 @@ export class WebDavClient {
 
   /** Create the remote base dir chain itself (used on first sync). */
   async ensureBaseDir(): Promise<void> {
-    const resp = await this.request("MKCOL", this.baseUrl + "/");
-    if (![201, 200, 405, 301].includes(resp.status)) throw davError("MKCOL", resp, "");
+    if (this.baseExists) return;
+    let url = this.rootUrl;
+    for (const segment of this.baseUrl.slice(this.rootUrl.length).split("/").filter(Boolean)) {
+      url += `/${segment}`;
+      const resp = await this.request("MKCOL", url + "/");
+      if (![201, 200, 405, 301].includes(resp.status)) throw davError("MKCOL", resp, "");
+    }
   }
 
   private async mkcol(dirPath: string): Promise<void> {
     const resp = await this.request("MKCOL", this.urlFor(dirPath, true));
     // 405 = already exists; 409 = parent missing (shouldn't happen given the ordered chain)
     if (![201, 200, 405].includes(resp.status)) throw davError("MKCOL", resp, dirPath);
-  }
-
-  /** Called at the start of each sync run so stale dir knowledge doesn't linger. */
-  resetDirCache(): void {
-    this.knownDirs.clear();
-    this.dirLocks.clear();
-    this.putFailures = 0;
-    this.putSuccesses = 0;
   }
 }
