@@ -1,10 +1,13 @@
-import { Notice, Plugin } from "obsidian";
-import { DEFAULT_SETTINGS, KoofrSyncSettings, SyncProgress, SyncRecord } from "./types";
+import { Notice, Platform, Plugin, normalizePath } from "obsidian";
+import { DEFAULT_SETTINGS, KoofrSyncSettings, PluginData, SyncProgress, SyncRecord } from "./types";
 import { KoofrSyncSettingTab } from "./settings";
 import { WebDavClient } from "./webdav";
 import { SyncEngine, FullSyncPlan } from "./sync";
 import { BaseCache } from "./basecache";
 import { compileIgnores, builtinIgnores } from "./ignore";
+
+/** Our ID up to 0.1.4. Another plugin in the community store owns it, so its updates overwrote ours. */
+const OLD_ID = "koofr-sync";
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -16,6 +19,9 @@ export default class KoofrSyncPlugin extends Plugin {
   records: Record<string, SyncRecord> = {};
   private statusBar: HTMLElement | null = null;
   private syncing = false;
+  private progressText = "";
+  private progressNotice: Notice | null = null;
+  private errorNotice: Notice | null = null;
   private autoSyncTimer: number | null = null;
 
   async onload(): Promise<void> {
@@ -56,9 +62,38 @@ export default class KoofrSyncPlugin extends Plugin {
   }
 
   async loadAll(): Promise<void> {
-    const data = (await this.loadData()) as { settings?: Partial<KoofrSyncSettings>; records?: Record<string, SyncRecord> } | null;
+    let data = (await this.loadData()) as Partial<PluginData> | null;
+    if (!data && (data = await this.importOldData())) await this.saveData(data);
     this.settings = { ...DEFAULT_SETTINGS, ...(data?.settings ?? {}) };
     this.records = data?.records ?? {};
+  }
+
+  /** Without the old history, files deleted since the last sync would come back. */
+  private async importOldData(): Promise<PluginData | null> {
+    const { adapter, configDir } = this.app.vault;
+    const oldDir = normalizePath(`${configDir}/plugins/${OLD_ID}`);
+    let data: PluginData;
+    try {
+      if (!(await adapter.exists(`${oldDir}/data.json`))) return null;
+      data = JSON.parse(await adapter.read(`${oldDir}/data.json`));
+    } catch (e) {
+      console.warn("[koofr-sync] could not read the old plugin data", e);
+      return null;
+    }
+    // The other plugin saves to the same path; only take data that is ours.
+    if (typeof data?.settings?.webdavUrl !== "string" || !data.records) return null;
+    try {
+      if (await adapter.exists(`${oldDir}/basecache.json`)) {
+        await adapter.copy(`${oldDir}/basecache.json`, `${this.pluginDir()}/basecache.json`);
+      }
+    } catch (e) {
+      console.warn("[koofr-sync] could not copy the old merge bases", e);
+    }
+    return data;
+  }
+
+  private pluginDir(): string {
+    return this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
   }
 
   async saveAll(): Promise<void> {
@@ -86,19 +121,44 @@ export default class KoofrSyncPlugin extends Plugin {
   private onProgress = (p: SyncProgress): void => {
     switch (p.phase) {
       case "listing":
-        this.setStatus("Koofr: listing…");
+        this.showProgress(p.done ? `listing… ${p.done} folders` : "listing…");
         break;
       case "planning":
-        this.setStatus("Koofr: planning…");
+        this.showProgress("planning…");
         break;
       case "applying":
-        this.setStatus(`Koofr: ${p.done}/${p.total}`);
+        // Background runs stay quiet until there is something to transfer.
+        this.openProgressNotice();
+        this.showProgress(`${p.done}/${p.total}`);
         break;
       case "saving":
-        this.setStatus("Koofr: saving…");
+        this.showProgress("saving…");
         break;
     }
   };
+
+  private showProgress(text: string): void {
+    this.progressText = text;
+    this.setStatus(`Koofr: ${text}`);
+    this.progressNotice?.setMessage(`Koofr Sync: ${text}`);
+  }
+
+  /** Obsidian has no status bar on phones and tablets, so progress goes to a notice there. */
+  private openProgressNotice(): void {
+    if (!Platform.isMobile || this.progressNotice) return;
+    this.progressNotice = new Notice(`Koofr Sync: ${this.progressText}`, 0);
+  }
+
+  private closeProgressNotice(): void {
+    this.progressNotice?.hide();
+    this.progressNotice = null;
+  }
+
+  /** Stays until dismissed; replaces the previous one so failing auto-syncs don't pile up. */
+  private showError(message: string): void {
+    this.errorNotice?.hide();
+    this.errorNotice = new Notice(message, 0);
+  }
 
   async runSync(dryRun: boolean, interactive: boolean): Promise<void> {
     const s = this.settings;
@@ -107,12 +167,32 @@ export default class KoofrSyncPlugin extends Plugin {
       return;
     }
     if (this.syncing) {
-      if (interactive) new Notice("Koofr Sync: a sync is already running.");
+      if (interactive && Platform.isMobile) {
+        this.closeProgressNotice(); // it may have been tapped away
+        this.openProgressNotice();
+      } else if (interactive) {
+        new Notice("Koofr Sync: a sync is already running.");
+      }
+      return;
+    }
+    // `plugins` is not in the public typings.
+    const { plugins } = this.app as unknown as { plugins?: { enabledPlugins?: Set<string> } };
+    if (plugins?.enabledPlugins?.has(OLD_ID)) {
+      this.showError(
+        `Koofr WebDAV Sync is paused: disable the plugin "Koofr Sync" (${OLD_ID}) in Community plugins first. Two plugins syncing one vault can overwrite each other.`
+      );
+      return;
+    }
+    // Until then the file list is incomplete, and missing files would be deleted from the server.
+    if (!this.app.workspace.layoutReady) {
+      if (interactive) new Notice("Koofr Sync: Obsidian is still loading this vault. Try again in a moment.");
       return;
     }
     this.syncing = true;
 
     try {
+      this.showProgress("starting…");
+      if (interactive) this.openProgressNotice();
       const { regexes, invalidLines } = compileIgnores(s.ignoreRegexText);
       if (invalidLines.length > 0) {
         new Notice(`Koofr Sync: skipping invalid ignore regex: ${invalidLines.join(", ")}`);
@@ -120,8 +200,7 @@ export default class KoofrSyncPlugin extends Plugin {
       const ignores = [...builtinIgnores(this.app.vault.configDir), ...regexes];
 
       const client = new WebDavClient(s.webdavUrl, s.username, s.password, s.remoteBaseDir);
-      const baseCache = new BaseCache(this.app, this.manifest.dir ?? `${this.app.vault.configDir}/plugins/koofr-sync`);
-      await baseCache.load();
+      const baseCache = new BaseCache(this.app, this.pluginDir());
 
       const engine = new SyncEngine({
         app: this.app,
@@ -153,17 +232,20 @@ export default class KoofrSyncPlugin extends Plugin {
 
       const guard = engine.checkGuard(plan);
       if (guard) {
-        new Notice(guard, 0);
+        this.showError(guard);
         this.setStatus("Koofr: aborted");
         return;
       }
 
+      if (plan.dropRecords.length > 0 || plan.items.some((i) => i.action !== "skip")) await baseCache.load();
       await client.ensureBaseDir();
       const result = await engine.execute(plan);
 
       s.lastSyncAt = Date.now();
       await this.saveAll();
 
+      this.closeProgressNotice();
+      this.errorNotice?.hide();
       const c = result.counts;
       const parts: string[] = [];
       if (c.uploaded) parts.push(`${c.uploaded} up`);
@@ -172,6 +254,7 @@ export default class KoofrSyncPlugin extends Plugin {
       if (c.keptBoth) parts.push(`${c.keptBoth} kept both`);
       if (c.deletedLocal + c.deletedRemote) parts.push(`${c.deletedLocal + c.deletedRemote} deleted`);
       if (result.failures.length) parts.push(`${result.failures.length} failed`);
+      if (c.postponedDeletes) parts.push(`${c.postponedDeletes} deletion(s) postponed`);
       const summary = parts.length ? parts.join(", ") : "no changes";
 
       if (result.failures.length > 0) {
@@ -193,13 +276,18 @@ export default class KoofrSyncPlugin extends Plugin {
         );
       }
 
-      this.setStatus(`Koofr: ✓ ${formatTime(s.lastSyncAt)}`);
+      this.setStatus(
+        result.failures.length > 0
+          ? `Koofr: ${result.failures.length} failed`
+          : `Koofr: ✓ ${formatTime(s.lastSyncAt)}`
+      );
     } catch (e) {
       console.error("[koofr-sync] sync failed", e);
       const msg = e instanceof Error ? e.message : String(e);
-      new Notice(`Koofr Sync failed: ${msg}`, 0);
+      this.showError(`Koofr Sync failed: ${msg}`);
       this.setStatus("Koofr: error");
     } finally {
+      this.closeProgressNotice();
       this.syncing = false;
     }
   }

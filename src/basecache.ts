@@ -37,16 +37,22 @@ export class BaseCache {
 
   async save(): Promise<void> {
     if (!this.dirty) return;
+    this.dirty = false; // before the write, so entries added while it runs are saved next time
     try {
       await this.app.vault.adapter.write(this.filePath, JSON.stringify(this.cache));
-      this.dirty = false;
     } catch (e) {
+      this.dirty = true;
       console.warn("[koofr-sync] failed to save basecache.json", e);
     }
   }
 
   get(path: string): string | undefined {
     return this.cache[path];
+  }
+
+  /** Whether `content` is exactly the last-synced content. False when nothing is cached. */
+  matches(path: string, content: ArrayBuffer): boolean {
+    return this.cache[path] !== undefined && this.cache[path] === new TextDecoder("utf-8").decode(content);
   }
 
   /** Store base content for a path; ignores non-text or oversized content. */

@@ -1,11 +1,12 @@
 {
   "name": "obsidian-koofr-sync",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Sync your Obsidian vault to Koofr (or any WebDAV server) with smart conflict handling and safety guards.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "test": "esbuild test/sync.test.ts --bundle --platform=node --alias:obsidian=./test/obsidian-stub.ts --outfile=node_modules/.cache/sync.test.cjs --log-level=warning && node node_modules/.cache/sync.test.cjs"
   },
   "keywords": [
     "obsidian",
